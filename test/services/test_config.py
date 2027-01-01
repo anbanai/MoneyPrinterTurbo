@@ -96,6 +96,7 @@ class TestConfigPersistence:
             "music_timeout": 600,
         }
         assert example_config["whisper"]["device"] == "cpu"
+        assert example_config["whisper"]["language"] == ""
 
     def test_example_config_covers_llm_provider_registry(self):
         """Registry 中可配置的 Provider 字段必须能在示例文件中被发现。"""
@@ -373,6 +374,29 @@ class TestConfigPersistence:
             config.ui.update(original_ui)
             config._cfg.clear()
             config._cfg.update(original_cfg)
+
+    def test_nonblocking_update_persists_new_toml_types(self, tmp_path, monkeypatch):
+        path = tmp_path / "config.toml"
+        ui = config._SynchronizedConfig(font_size=84.0, subtitle_enabled=0)
+        monkeypatch.setattr(config, "ui", ui)
+        monkeypatch.setattr(config, "_cfg", {})
+        monkeypatch.setattr(config, "root_dir", str(tmp_path))
+        monkeypatch.setattr(config, "config_file", str(path))
+
+        assert config.update_config_values_nonblocking(
+            ui, {"font_size": 84, "subtitle_enabled": False}
+        )
+        config.save_config()
+
+        saved = tomllib.loads(path.read_text(encoding="utf-8"))["ui"]
+        assert type(saved["font_size"]) is int and saved["font_size"] == 84
+        assert saved["subtitle_enabled"] is False
+
+    def test_bulk_update_keeps_type_changes(self):
+        ui = config._SynchronizedConfig(stroke_width=1, subtitle_enabled=1)
+        ui.update(stroke_width=1.0, subtitle_enabled=True)
+        assert type(ui["stroke_width"]) is float and ui["stroke_width"] == 1.0
+        assert ui["subtitle_enabled"] is True
 
     def test_runtime_config_lock_blocks_concurrent_config_writes(self):
         """长任务持有运行锁时，其它会话不能在任务中途改写全局配置。"""

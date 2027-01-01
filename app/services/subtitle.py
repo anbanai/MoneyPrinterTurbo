@@ -2,6 +2,7 @@ import json
 import os.path
 import tempfile
 import threading
+import unicodedata
 from timeit import default_timer as timer
 
 from loguru import logger
@@ -12,14 +13,57 @@ from app.utils import utils
 from app.utils.subtitle_reader import file_to_subtitles as file_to_subtitles
 from app.utils.subtitle_writer import write_subtitle_file
 
+
+def _normalize_whisper_language(value) -> str | None:
+    """Return a trimmed lowercase Whisper language code, or None for auto-detect."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        logger.warning(f"ignoring invalid [whisper].language setting: {value!r}")
+        return None
+    normalized = value.strip().lower()
+    return normalized or None
+
+
 model_size = config.whisper.get("model_size", "large-v3")
 device = config.whisper.get("device", "cpu")
 compute_type = config.whisper.get("compute_type", "int8")
 initial_prompt = config.whisper.get("initial_prompt", "") or None
+_INITIAL_LANGUAGE = _normalize_whisper_language(
+    config.whisper.get("language") if isinstance(config.whisper, dict) else None
+)
+language = _INITIAL_LANGUAGE
 _WHISPER_NOT_IMPORTED = object()
 WhisperModel = _WHISPER_NOT_IMPORTED
 model = None
 _model_init_lock = threading.Lock()
+
+
+def _resolve_language() -> str | None:
+    """Resolve the active Whisper language from module override or live config."""
+    if language != _INITIAL_LANGUAGE:
+        return _normalize_whisper_language(language)
+    configured = config.whisper.get("language") if isinstance(config.whisper, dict) else None
+    return _normalize_whisper_language(configured)
+
+
+def validate_language() -> str | None:
+    """Return the active language, or raise ValueError for a code Whisper would reject."""
+    code = _resolve_language()
+    # English-only models ignore the setting, so any value works with them.
+    if code is None or str(model_size).endswith(".en"):
+        return code
+    try:
+        # Imported on first use, like WhisperModel below.
+        from faster_whisper.tokenizer import _LANGUAGE_CODES
+    except ImportError:
+        return code
+    if code not in _LANGUAGE_CODES:
+        raise ValueError(
+            f"invalid [whisper].language setting: {code!r}; use a Whisper code such as "
+            '"en" for English or "zh" for Chinese, or leave it blank for auto-detection'
+        )
+    return code
 
 
 def _ensure_model_loaded() -> bool:
@@ -64,12 +108,66 @@ def _ensure_model_loaded() -> bool:
     return True
 
 
+def _end_of_last_stop(text: str) -> int:
+    """Return the index after the punctuation mark that ends text, or 0 without one."""
+    # Look past attached closing marks without removing them from the caption.
+    end = len(text)
+    while end:
+        char = text[end - 1]
+        if not (char.isspace() or char in "\"'" or unicodedata.category(char) in {"Pe", "Pf"}):
+            break
+        end -= 1
+    return end if text.endswith(tuple(const.PUNCTUATIONS), 0, end) else 0
+
+
+def _find_sentence_ends(words) -> set[int]:
+    """
+    Return the indexes of the words of a segment that end a sentence.
+
+    The segment is split like a script, so that the dot of "Dr. Smith" or "9 a.m. sharp" ends
+    no caption. In Chinese and Japanese Whisper returns "3.14" as the words "3." and "14", and
+    "10:30" as "10:" and "30": those stay together as well.
+    """
+    text = ""
+    word_ends = []
+    for word in words:
+        if word.word[:1].isupper() and _end_of_last_stop(text):
+            # A capital letter starts a sentence here, also without a space before it.
+            text += " "
+        text += word.word
+        word_ends.append(len(text))
+
+    line_spans = []
+    line_end = 0
+    for line in utils.split_string_by_punctuations(
+        text, split_thai_and_lao_sentences=False
+    ):
+        line_start = text.index(line, line_end)
+        line_end = line_start + len(line)
+        line_spans.append((line_start, line_end))
+
+    sentence_ends = set()
+    word_start = 0
+    for index, word_end in enumerate(word_ends):
+        sentence_end = _end_of_last_stop(text[:word_end])
+        for line_start, line_end in line_spans:
+            if line_start < sentence_end <= line_end:
+                # The line goes on after this mark, or keeps it with a closing quote mark.
+                sentence_end = line_end
+                break
+        if word_start < sentence_end <= word_end:
+            sentence_ends.add(index)
+        word_start = word_end
+    return sentence_ends
+
+
 def create(
     audio_file,
     subtitle_file: str = "",
     word_level: bool = False,
     log_details: bool = True,
 ):
+    whisper_language = validate_language()
     if not _ensure_model_loaded():
         if WhisperModel is None:
             logger.warning("faster_whisper not available, skipping whisper subtitle generation")
@@ -88,6 +186,7 @@ def create(
         vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=500),
         **({"initial_prompt": initial_prompt} if initial_prompt else {}),
+        **({"language": whisper_language} if whisper_language else {}),
     )
 
     logger.info(
@@ -118,11 +217,22 @@ def create(
             recognized(segment.text, segment.start, segment.end)
             continue
 
+        first_cue = len(subtitles)
         if word_level:
+            # Whisper can align several words to the same instant. Carry their
+            # original spacing into the next visible cue, or the last one in the segment.
+            pending = ""
             for word in segment.words:
-                cleaned_word = word.word.strip()
-                if cleaned_word:
-                    recognized(cleaned_word, word.start, word.end)
+                pending += word.word
+                if round(word.end * 1000) <= round(word.start * 1000):
+                    continue
+                recognized(pending, word.start, word.end)
+                pending = ""
+            if pending.strip():
+                if len(subtitles) > first_cue:
+                    subtitles[-1]["msg"] += pending.rstrip()
+                else:
+                    recognized(pending, segment.start, segment.end)
             continue
 
         words_idx = 0
@@ -134,16 +244,18 @@ def create(
 
         if segment.words:
             is_segmented = False
+            sentence_ends = _find_sentence_ends(segment.words)
             for word in segment.words:
                 if not is_segmented:
                     seg_start = word.start
                     is_segmented = True
 
                 seg_end = word.end
-                # Accumulate words; only trailing punctuation ends a sentence.
+                # Accumulate words up to the end of the sentence.
                 seg_text += word.word
 
-                if word.word.rstrip().endswith(tuple(const.PUNCTUATIONS)):
+                # Carry an invisible sentence into the next cue.
+                if words_idx in sentence_ends and round(seg_end * 1000) > round(seg_start * 1000):
                     # Punctuation inside a word (3.14, 1,000, 12:30) is not a
                     # sentence boundary. Remove only actual trailing delimiters.
                     seg_text = seg_text.rstrip().rstrip("".join(const.PUNCTUATIONS))
@@ -158,10 +270,15 @@ def create(
                     seg_end = word.end
                 words_idx += 1
 
-        if not seg_text:
+        if not seg_text.strip():
             continue
 
-        recognized(seg_text, seg_start, seg_end)
+        if round(seg_end * 1000) > round(seg_start * 1000):
+            recognized(seg_text, seg_start, seg_end)
+        elif len(subtitles) > first_cue:
+            subtitles[-1]["msg"] += seg_text.rstrip()
+        else:
+            recognized(seg_text, segment.start, segment.end)
 
     end = timer()
 
@@ -359,6 +476,12 @@ def _end_of_script_line_in_cue(
     return end, False
 
 
+def _split_cue_times(timing):
+    # The SRT writer accepts both spaces and tabs around the timing arrow.
+    start, end = timing.split("-->", 1)
+    return start.strip(), end.strip()
+
+
 def _srt_time_to_seconds(value):
     hours, minutes, seconds = value.strip().replace(",", ".").split(":")
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
@@ -370,7 +493,8 @@ def _cut_cues(subtitle_items, first, last, cut_at):
 
     Return the time of the cut and the index of the first cue after it. When the
     cut is inside a cue, the rest of that cue replaces it, from the time of the
-    cut, which is in proportion to the characters before it.
+    cut, which is in proportion to the characters before it. Return None if
+    rounding to SRT milliseconds would leave either part with no duration.
     """
     offset = 0
     index = first
@@ -383,27 +507,32 @@ def _cut_cues(subtitle_items, first, last, cut_at):
 
     number, times, text = subtitle_items[index]
     text = text.strip()
-    start, end = times.split(" --> ")
+    start, end = _split_cue_times(times)
     position = min(max(cut_at - offset, 0), len(text))
     rest = text[position:].strip()
     if not rest:
         return end, index + 1
 
+    # SRT positioning fields follow the end timestamp and apply to both parts.
+    end_timestamp = end.split(maxsplit=1)[0]
+    settings = end[len(end_timestamp):]
     start_seconds = _srt_time_to_seconds(start)
-    cut_seconds = start_seconds + (
-        _srt_time_to_seconds(end) - start_seconds
-    ) * position / len(text)
+    end_seconds = _srt_time_to_seconds(end_timestamp)
+    cut_seconds = start_seconds + (end_seconds - start_seconds) * position / len(text)
     cut = utils.time_convert_seconds_to_hmsm(cut_seconds)
+    if not start_seconds < _srt_time_to_seconds(cut) < end_seconds:
+        return None
     subtitle_items[index] = (number, f"{cut} --> {end}", rest)
-    return cut, index
+    return cut + settings, index
 
 
 def similarity(a, b):
     # 大小写折叠可能改变字符数（例如 "İ".lower() 是两个码点），编辑距离与分母
     # 必须用同一份归一化后的文本，否则结果会超出 [0, 1]。两个空串视为完全相同，
     # 避免除零；字幕校正会拿空脚本行或空的转写文本参与比较。
-    normalized_a = a.lower()
-    normalized_b = b.lower()
+    # Compare equivalent spellings without rewriting the script or cue text.
+    normalized_a = unicodedata.normalize("NFC", a).lower()
+    normalized_b = unicodedata.normalize("NFC", b).lower()
     max_length = max(len(normalized_a), len(normalized_b))
     if max_length == 0:
         return 1.0
@@ -439,8 +568,7 @@ def _align(script_lines, subtitle_items, cut_cues):
             subtitle_index += 1
         else:
             combined_subtitle = subtitle_line
-            start_time = subtitle_items[subtitle_index][1].split(" --> ")[0]
-            end_time = subtitle_items[subtitle_index][1].split(" --> ")[1]
+            start_time, end_time = _split_cue_times(subtitle_items[subtitle_index][1])
             next_subtitle_index = subtitle_index + 1
 
             while next_subtitle_index < len(subtitle_items):
@@ -449,7 +577,7 @@ def _align(script_lines, subtitle_items, cut_cues):
                     script_line, combined_subtitle + " " + next_subtitle
                 ) > similarity(script_line, combined_subtitle):
                     combined_subtitle += " " + next_subtitle
-                    end_time = subtitle_items[next_subtitle_index][1].split(" --> ")[1]
+                    _, end_time = _split_cue_times(subtitle_items[next_subtitle_index][1])
                     next_subtitle_index += 1
                 else:
                     break
@@ -473,9 +601,13 @@ def _align(script_lines, subtitle_items, cut_cues):
                 )
                 tied = tied or tie
                 if line_end is not None:
-                    end_time, next_subtitle_index = _cut_cues(
+                    cut = _cut_cues(
                         subtitle_items, subtitle_index, next_subtitle_index, line_end
                     )
+                    if cut is None:
+                        # An incomplete cut alignment falls back to the uncut one.
+                        break
+                    end_time, next_subtitle_index = cut
                     combined_subtitle = combined_subtitle[:line_end].strip()
 
             new_subtitle_items.append(
